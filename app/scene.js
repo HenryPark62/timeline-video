@@ -24,7 +24,7 @@ export const ease = (p) => {
  * walks around it, and each stay becomes a short pause however long it lasted.
  */
 export function scheduleTrack(track, seconds) {
-  const { mode, km, t } = track;
+  const { mode, drawn, t } = track;
   const legs = mode.length;
   const weight = new Float64Array(legs);
   let moveTotal = 0;
@@ -40,9 +40,9 @@ export function scheduleTrack(track, seconds) {
     }
     let j = i;
     while (j < legs && mode[j] === mode[i]) j++;
-    const dist = km[j] - km[i];
+    const dist = drawn[j] - drawn[i];
     const w = dist ** 0.35 * Math.min(1, dist / 0.3); // near-zero stretches get near-zero time
-    for (let k = i; k < j; k++) weight[k] = dist > 0 ? (w * (km[k + 1] - km[k])) / dist : 0;
+    for (let k = i; k < j; k++) weight[k] = dist > 0 ? (w * (drawn[k + 1] - drawn[k])) / dist : 0;
     moveTotal += w;
     i = j;
   }
@@ -262,8 +262,10 @@ export function buildScene(track, data, cities, options) {
     const mode = track.mode[leg];
     const here = [latFromY(hy[i]), lngFromX(hx[i] - Math.floor(hx[i]))];
     const city = cityOf(here);
-    places.push((mode === 'flight' && flightText.get(leg)) || placeText(city));
-    countries.push(countryText(city));
+    // Nobody knows which way an unrecorded move went, so don't name the places along the line.
+    const gap = mode === 'gap' ? '기록 없음' : '';
+    places.push(gap || (mode === 'flight' && flightText.get(leg)) || placeText(city));
+    countries.push(gap || countryText(city));
     icons.push(mode);
   }
   places = calm(places, countries, fps * 0.8);

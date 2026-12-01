@@ -12,18 +12,31 @@ const TRIP_KM = 60; // this far from every home counts as being away
 const TRIP_MIN_MS = 5 * HOUR;
 const ARC_KM = 100; // longer jumps follow the great circle
 const MAX_SPEED_KMH = 1200;
+const GAP_KM = 2; // a place's centre can be this far from where its visit really ended
+const PATH_ROUNDING_MS = 60_000; // path points are often timed to the minute
 
-/** Homes marked by Google, or else the places where 25%+ of two or more weeks was spent. */
-export function findHomes(visits) {
+function clusterVisits(visits) {
   const clusters = [];
-  const marked = visits.some((v) => v.place === 'home');
   for (const v of visits) {
-    if (marked && v.place !== 'home') continue;
     let c = clusters.find((k) => haversine(k.lat, k.lng, v.lat, v.lng) < 0.4);
     if (!c) clusters.push((c = { lat: v.lat, lng: v.lng, ms: 0 }));
     c.ms += v.end - v.start;
   }
-  if (marked) return clusters;
+  return clusters;
+}
+
+/** Where the most time was spent: a starting view for choosing a home, not a guess at one. */
+export function mainPlace(data) {
+  const clusters = clusterVisits(data.visits);
+  if (!clusters.length) return data.points[0] ?? null;
+  return clusters.reduce((a, b) => (b.ms > a.ms ? b : a));
+}
+
+/** Homes marked by Google, or else the places where 25%+ of two or more weeks was spent. */
+export function findHomes(visits) {
+  const marked = visits.filter((v) => v.place === 'home');
+  if (marked.length) return clusterVisits(marked);
+  const clusters = clusterVisits(visits);
   const total = clusters.reduce((sum, c) => sum + c.ms, 0);
   return clusters.filter((c) => c.ms >= 14 * DAY && c.ms >= total * 0.25);
 }
@@ -86,6 +99,13 @@ function dropSpikes(nodes) {
   return out;
 }
 
+/** Whether b is farther from a than anyone could have travelled: the move wasn't recorded. */
+function isGap(a, b) {
+  const rounding = a.rank === RANK.path || b.rank === RANK.path ? PATH_ROUNDING_MS : 0;
+  const reach = (MAX_SPEED_KMH * (b.t - a.t + rounding)) / HOUR;
+  return haversine(a.lat, a.lng, b.lat, b.lng) > GAP_KM + reach;
+}
+
 function modeFinder(activities) {
   let i = 0;
   return (t) => {
@@ -98,9 +118,11 @@ function modeFinder(activities) {
 /**
  * Build the track for [from, to].
  * Returns null when there is no movement in the range.
- *   t, x, y, km   per-point time, world position (x is unwrapped across the date line)
- *                 and cumulative distance
- *   mode[i]       transport mode of the leg i -> i+1 (null = unknown, 'stay' = standing still)
+ *   t, x, y       per-point time and world position (x is unwrapped across the date line)
+ *   km            cumulative recorded distance, without gaps
+ *   drawn         cumulative length of the drawn line, with gaps
+ *   mode[i]       transport mode of the leg i -> i+1 (null = unknown, 'stay' = standing still,
+ *                 'gap' = the move between two records is missing)
  *   stays         [{ i, start, end, lat, lng, name, place }] where leg i is the stay
  *   latlng        [lat, lng] per point
  *
@@ -128,6 +150,8 @@ export function buildTrack(data, { from, to, homes = [], homeShift = null }) {
   }
   nodes.sort((a, b) => a.t - b.t || a.rank - b.rank);
   nodes = dropSpikes(nodes);
+  // Find gaps before hiding homes, because that moves points.
+  nodes = nodes.map((n, i) => (i && isGap(nodes[i - 1], n) ? { ...n, gap: true } : n));
 
   if (homeShift !== null) {
     const zones = homes.map((h) => offsetBy(h.lat, h.lng, HOME_SHIFT_KM, homeShift));
@@ -137,9 +161,9 @@ export function buildTrack(data, { from, to, homes = [], homeShift = null }) {
     });
   }
 
-  const track = { t: [], x: [], y: [], km: [], latlng: [], mode: [], stays: [] };
+  const track = { t: [], x: [], y: [], km: [], drawn: [], latlng: [], mode: [], stays: [] };
   const modeAt = modeFinder(data.activities);
-  const push = (t, lat, lng, km) => {
+  const push = (t, lat, lng, km, drawn) => {
     let x = mercX(lng);
     if (track.x.length) x += Math.round(track.x[track.x.length - 1] - x);
     track.t.push(t);
@@ -147,13 +171,15 @@ export function buildTrack(data, { from, to, homes = [], homeShift = null }) {
     track.y.push(mercY(lat));
     track.latlng.push([lat, lng]);
     track.km.push(km);
+    track.drawn.push(drawn);
   };
 
   let km = 0;
+  let drawn = 0;
   nodes.forEach((n, i) => {
     const prev = nodes[i - 1];
     if (!prev) {
-      push(n.t, n.lat, n.lng, 0);
+      push(n.t, n.lat, n.lng, 0, 0);
       return;
     }
     const d = haversine(prev.lat, prev.lng, n.lat, n.lng);
@@ -161,27 +187,29 @@ export function buildTrack(data, { from, to, homes = [], homeShift = null }) {
       const { start, end, lat, lng, name, place } = { ...prev.visit, lat: n.lat, lng: n.lng };
       track.stays.push({ i: track.t.length - 1, start, end, lat, lng, name, place });
       track.mode.push('stay');
-      push(n.t, n.lat, n.lng, km);
+      push(n.t, n.lat, n.lng, km, drawn);
       return;
     }
     if (d < 0.003) return; // same spot; nothing to draw
-    let mode = modeAt((prev.t + n.t) / 2);
+    let mode = n.gap ? 'gap' : modeAt((prev.t + n.t) / 2);
     const hours = Math.max(n.t - prev.t, 1) / HOUR;
     if (!mode && d > 150 && d / hours > 250) mode = 'flight';
+    const counted = n.gap ? 0 : d;
     const steps = d > ARC_KM ? Math.min(96, Math.ceil(d / 40)) : 1;
     for (let s = 1; s <= steps; s++) {
       const f = s / steps;
       const [lat, lng] = s === steps ? [n.lat, n.lng] : greatCircle([prev.lat, prev.lng], [n.lat, n.lng], f);
       track.mode.push(mode);
-      push(prev.t + (n.t - prev.t) * f, lat, lng, km + d * f);
+      push(prev.t + (n.t - prev.t) * f, lat, lng, km + counted * f, drawn + d * f);
     }
-    km += d;
+    km += counted;
+    drawn += d;
   });
 
   track.totalKm = km;
   track.minX = track.x.reduce((a, b) => Math.min(a, b), Infinity);
   track.maxX = track.x.reduce((a, b) => Math.max(a, b), -Infinity);
-  return km > 0.05 ? track : null;
+  return drawn > 0.05 ? track : null;
 }
 
 /** Epoch ms of local midnight (in the place's own time zone) for a 'YYYY-MM-DD' string. */

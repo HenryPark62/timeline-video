@@ -18,7 +18,7 @@
         <ul>
           <li>지도 서버(OpenFreeMap, 위성 지도는 EOX)는 접속한 IP 주소와 요청한 지역을 알 수 있어요.</li>
           <li>github.io 주소로 접속하면 GitHub에도 IP 주소 같은 접속 기록이 남을 수 있어요.</li>
-          <li>집 위치 숨기기는 동네나 회사, 학교까지 가려 주지 않아요. 공유하기 전에 영상을 꼭 확인하세요. 숨길 방향을 계속 같게 유지하려고 쿠키를 하나 저장해요.</li>
+          <li>집 위치 숨기기는 동네나 회사, 학교까지 가려 주지 않아요. 집을 여러 번 지정하면 숨기는 위치가 조금씩 달라지니, 그렇게 만든 영상을 여러 개 공개하지 마세요. 공유하기 전에 영상을 꼭 확인하세요. 숨길 방향을 계속 같게 유지하려고 쿠키를 하나 저장해요.</li>
           <li>위성 지도는 비상업적 용도로만 쓸 수 있어요(<a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.ko">CC BY-NC-SA 4.0</a>). 영상 속 지도 출처 표시는 지우지 마세요.</li>
         </ul>
         <ul>
@@ -32,7 +32,7 @@
 
     <section>
       <label class="drop" id="drop">
-        <input type="file" id="file" accept=".json,application/json" multiple>
+        <input type="file" id="file" accept=".json,.txt,application/json,text/plain" multiple>
         <strong id="fileTitle">타임라인 JSON 파일 선택</strong>
         <span id="fileNote">여기로 끌어다 놓아도 돼요</span>
       </label>
@@ -112,6 +112,7 @@
           <label>색상<input type="color" id="color" value="#ff5a36" disabled></label>
         </div>
         <label class="check"><input type="checkbox" id="hideHome" checked><span>집 위치 숨기기<small id="homeNote"></small></span></label>
+        <button type="button" class="link" id="pickHome">지도에서 집 지정하기</button>
       </section>
     </div>
 
@@ -158,6 +159,17 @@
       <p class="warn" id="mapWarn" role="status" hidden></p>
     </div>
   </main>
+
+  <dialog id="homeDialog" aria-labelledby="homeHeading">
+    <h2 id="homeHeading">집 위치 지정</h2>
+    <p class="hint" id="homeHelp" aria-live="polite"></p>
+    <div id="homeMap"></div>
+    <p class="hint">지정한 위치는 저장하지 않아서, 파일을 다시 열면 다시 지정해야 해요. 지도 서버는 여기서 본 지역을 알 수 있어요.</p>
+    <div class="buttons">
+      <button type="button" class="secondary" id="homeCancel">취소</button>
+      <button type="button" class="primary" id="homeSave">적용하기</button>
+    </div>
+  </dialog>
 
   <script type="module" src="main.js"></script>
 </body>

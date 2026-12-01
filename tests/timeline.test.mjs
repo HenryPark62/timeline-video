@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { CityIndex, haversine, latFromY, lngFromX, mercX, mercY } from '../app/geo.js';
-import { mergeData, normalizeMode, offsetAt, parseLatLng, parseTimeline } from '../app/parser.js';
-import { buildTrack, dayStart, findHomes, findTrips, localDate } from '../app/track.js';
+import { isCutOff, mergeData, normalizeMode, offsetAt, parseLatLng, parseTimeline } from '../app/parser.js';
+import { buildTrack, dayStart, findHomes, findTrips, localDate, mainPlace } from '../app/track.js';
 import { buildScene, calm, durationText, scheduleTrack, steady } from '../app/scene.js';
 import { makeSample } from '../app/sample.js';
 
@@ -172,6 +172,25 @@ test('files that are not a timeline are rejected', () => {
   }
 });
 
+test('cut-off files are told apart from other broken ones', () => {
+  const text = JSON.stringify([{ visit: { a: 1 } }, { visit: { a: 2 } }], null, 2);
+  for (let n = 1; n < text.length; n++) assert.ok(isCutOff(text.slice(0, n)), `cut at ${n}`);
+  for (const other of [text, `\r\n${text}\r\n`, '', 'hello', '{"a": oops}']) assert.ok(!isCutOff(other));
+});
+
+test('a long stay logged as an activity gets no transport mode', () => {
+  const mode = (hours, distanceMeters) => {
+    const start = Date.parse('2024-05-03T00:00:00Z');
+    const activity = { start: 'geo:37.5,127.0', end: 'geo:37.502,127.0', topCandidate: { type: 'walking' }, distanceMeters };
+    const times = { startTime: new Date(start).toISOString(), endTime: new Date(start + hours * 3600e3).toISOString() };
+    return load([{ ...times, activity }]).activities[0]?.mode ?? null;
+  };
+  assert.equal(mode(24, '400.0'), null);
+  assert.equal(mode(5, '15000.0'), 'walk'); // a long hike in a loop
+  assert.equal(mode(5, undefined), 'walk'); // no distance to judge by
+  assert.equal(mode(1, '200.0'), 'walk');
+});
+
 test('loading the same file twice changes nothing', () => {
   assert.deepEqual(load(makeSample(), makeSample()).visits, load(makeSample()).visits);
   assert.equal(load(makeSample(), makeSample()).points.length, load(makeSample()).points.length);
@@ -283,6 +302,71 @@ test('GPS spikes are removed, flights are kept and curved', () => {
   near(flight.totalKm, 9640, 60);
   assert.ok(flight.maxX - flight.minX < 0.5, 'takes the short way over the Pacific');
   assert.ok(Math.min(...flight.y) < mercY(45), 'bends north');
+});
+
+// A visit, then an activity that starts `km` north of it `seconds` later.
+const jump = (km, seconds = 0, type = 'walking') => {
+  const t = (s) => new Date(Date.parse('2024-05-03T00:00:00Z') + s * 1000).toISOString();
+  const lat = 36 + km / 111.195;
+  return load([
+    { startTime: t(0), endTime: t(3600), visit: { topCandidate: { placeLocation: 'geo:36,127' } } },
+    {
+      startTime: t(3600 + seconds),
+      endTime: t(5400 + seconds),
+      activity: { start: `geo:${lat},127`, end: `geo:${lat + 0.01},127`, topCandidate: { type } },
+    },
+  ]);
+};
+
+test('a jump between two records is a gap, not travel', () => {
+  for (const km of [5, 120, 300]) {
+    const track = buildTrack(jump(km), ALL);
+    assert.deepEqual([...new Set(track.mode)], ['stay', 'gap', 'walk'], `${km} km`);
+    near(track.totalKm, 1.11, 0.01);
+    near(track.drawn.at(-1), km + 1.11, 0.5);
+  }
+  for (const d of [jump(1.5), jump(50, 3600)]) assert.ok(!buildTrack(d, ALL).mode.includes('gap'));
+});
+
+test('a gap takes time on screen, names no city and stays in view', () => {
+  const d = jump(300);
+  const scene = buildScene(buildTrack(d, ALL), d, cities, { ...VIEW, seconds: 15 });
+  let shown = 0;
+  for (let n = 0; n < scene.totalFrames; n++) {
+    const s = scene.frame(n);
+    if (!s.started || s.outroSeconds > 0) continue;
+    const scale = 512 * 2 ** s.view.z;
+    assert.ok(Math.abs((s.x - s.view.x) * scale) < 960 * 0.45 && Math.abs((s.y - s.view.y) * scale) < 540 * 0.45, `frame ${n}`);
+    if (scene.track.mode[s.leg] !== 'gap') continue;
+    shown++;
+    assert.equal(s.place, '기록 없음');
+  }
+  assert.ok(shown > 30, `only ${shown} frames`);
+  assert.equal(scene.frame(scene.totalFrames - 1).km, scene.track.totalKm);
+});
+
+test('minute-rounded path points on a fast train are not a gap', () => {
+  const t = Date.parse('2024-05-03T00:00:00Z');
+  const points = [0, 1, 1.02, 3].map((min, i) => ({ t: t + min * 60e3, lat: 36 + (i * 5) / 111.2, lng: 127, rank: 2 }));
+  const track = buildTrack({ points, visits: [], activities: [{ start: t, end: t + 3 * 60e3, mode: 'train' }], offsets: [] }, ALL);
+  assert.deepEqual([...new Set(track.mode)], ['train']);
+});
+
+test('a home marked by hand is hidden like a detected one', () => {
+  const d = load(makeSample());
+  const real = findHomes(d.visits)[0];
+  assert.ok(haversine(mainPlace(d).lat, mainPlace(d).lng, real.lat, real.lng) < 0.4);
+  d.visits = d.visits.map((v) => ({ ...v, place: null }));
+  for (let way = 0; way < 6.28; way += 0.8) {
+    // Marked 350 m away from the real home, in every direction
+    const marked = { lat: real.lat + (0.35 * Math.cos(way)) / 111.2, lng: real.lng + (0.35 * Math.sin(way)) / 88.2 };
+    assert.ok(findTrips(d, [marked], cities).length === 2);
+    for (let angle = 0; angle < 6.28; angle += 0.8) {
+      const track = buildTrack(d, { ...ALL, homes: [marked], homeShift: angle });
+      const closest = Math.min(...track.latlng.map(([a, b]) => haversine(a, b, real.lat, real.lng)));
+      assert.ok(closest > 0.04, `${way}/${angle}: ${closest}`);
+    }
+  }
 });
 
 test('no movement in the range gives null', () => {

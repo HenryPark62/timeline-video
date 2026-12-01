@@ -20,6 +20,7 @@ const MODE_COLORS = {
   train: '#12a150',
   ferry: '#0ea5e9',
   flight: '#8b5cf6',
+  gap: '#858b98',
 };
 const MODE_ICONS = { walk: '🚶', bike: '🚲', car: '🚗', bus: '🚌', train: '🚆', ferry: '⛴️', flight: '✈️' };
 
@@ -89,6 +90,12 @@ export class Renderer {
     await loaded;
     this.themeId = ok ? id : null;
     return ok;
+  }
+
+  /** Catch up after another map has used the real clock, so time never runs backwards. */
+  resumeClock() {
+    this.clock = Math.max(this.clock, performance.now());
+    maplibregl.setNow(this.clock);
   }
 
   mapReady() {
@@ -240,14 +247,21 @@ export class Renderer {
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
     const past = this.trailPaths(scene, s, g, 0);
+    const dash = (mode) => ctx.setLineDash(mode === 'gap' ? [14 * g.u, 24 * g.u] : []);
     ctx.strokeStyle = this.theme.dark ? 'rgba(0,0,0,0.5)' : 'rgba(255,255,255,0.9)';
     ctx.lineWidth = 13 * g.u;
-    for (const path of past.values()) ctx.stroke(path);
+    for (const [mode, path] of past) {
+      dash(mode);
+      ctx.stroke(path);
+    }
     ctx.lineWidth = 7 * g.u;
     for (const [mode, path] of past) {
+      dash(mode);
       ctx.strokeStyle = this.color(mode);
       ctx.stroke(path);
     }
+
+    ctx.setLineDash([]);
 
     // A glow over the last moments of travel, fading out once the trip is over.
     const glow = 1 - clamp01(s.outroSeconds / 0.8);
@@ -262,6 +276,7 @@ export class Renderer {
       ctx.globalAlpha = 0.3 * glow;
       ctx.lineWidth = 24 * g.u;
       for (const [mode, path] of this.trailPaths(scene, s, g, lo)) {
+        if (mode === 'gap') continue;
         ctx.strokeStyle = this.color(mode);
         ctx.stroke(path);
       }

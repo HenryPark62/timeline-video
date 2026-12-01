@@ -1,8 +1,9 @@
 import { CityIndex } from './geo.js';
-import { buildTrack, dayStart, findHomes, findTrips, localDate } from './track.js';
+import { buildTrack, dayStart, findHomes, findTrips, localDate, mainPlace } from './track.js';
 import { buildScene, suggestSeconds } from './scene.js';
 import { Renderer } from './renderer.js';
 import { exportVideo } from './exporter.js';
+import { HomePicker } from './homepicker.js';
 import { THEMES } from './themes.js';
 import { makeSample } from './sample.js';
 
@@ -25,6 +26,7 @@ let playing = false;
 let dirty = false; // the preview needs to be redrawn
 let exporting = null; // AbortController while a video is being made
 let resultUrl = null;
+let picking = false; // the home map is open
 let mapOk = true; // whether the chosen map style could be loaded
 
 const citiesReady = fetch('data/cities.json')
@@ -61,7 +63,7 @@ function parseFiles(files) {
 }
 
 async function load(files) {
-  if (!files.length || exporting) return;
+  if (!files.length || exporting || picking) return;
   showError(el.fileError);
   const before = [el.fileTitle.textContent, el.fileNote.textContent];
   el.fileTitle.textContent = '불러오는 중…';
@@ -86,10 +88,7 @@ async function load(files) {
     input.min = first;
     input.max = last;
   }
-  el.homeNote.textContent = homes.length
-    ? '집 주변 약 1km 안의 경로를 다른 지점 하나로 뭉쳐서 보여줘요. 회사나 학교는 숨기지 않아요.'
-    : '기록에서 집 위치를 찾지 못해서 숨길 수 없어요. 공유하기 전에 영상을 확인해 주세요.';
-  el.hideHome.disabled = !homes.length;
+  showHomeState();
 
   const trips = showTrips();
   el.guide.hidden = true;
@@ -97,6 +96,38 @@ async function load(files) {
   if (trips.length) selectTrip(trips[0], el.trips.firstElementChild);
   else selectDays(7, el.ranges.querySelector('[data-days="7"]'));
 }
+
+function showHomeState() {
+  el.homeNote.textContent = homes.length
+    ? `집 ${homes.length}곳 주변 약 1km 안의 경로를 다른 지점 하나로 뭉쳐서 보여줘요. 회사나 학교는 숨기지 않아요.`
+    : '기록에서 집을 찾지 못해 지금은 숨길 수 없어요. 아래에서 집을 지정해 주세요.';
+  el.hideHome.disabled = !homes.length;
+  el.pickHome.textContent = homes.length ? '지도에서 집 확인하거나 바꾸기' : '지도에서 집 지정하기';
+}
+
+const homePicker = new HomePicker(el);
+
+el.pickHome.addEventListener('click', async () => {
+  if (picking || exporting) return;
+  picking = true;
+  playing = false;
+  updateControls();
+  let chosen;
+  try {
+    chosen = await homePicker.choose(homes, mainPlace(data));
+  } finally {
+    picking = false;
+    renderer?.resumeClock();
+    dirty = true;
+  }
+  if (!chosen) return;
+  homes = chosen;
+  if (homes.length) el.hideHome.checked = true;
+  showHomeState();
+  showTrips();
+  markPressed(null);
+  rebuild();
+});
 
 function dataRange() {
   let first = Infinity;
@@ -296,7 +327,7 @@ function tick(now) {
   requestAnimationFrame(tick);
   const elapsed = Math.min(100, now - lastTick);
   lastTick = now;
-  if (!scene || exporting || !el.result.hidden) return;
+  if (!scene || exporting || picking || !el.result.hidden) return;
   if (playing) {
     position += elapsed / 1000;
     if (position >= scene.seconds) {

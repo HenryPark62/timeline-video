@@ -8,6 +8,7 @@
 import { haversine } from './geo.js';
 
 const MIN = 60_000;
+const HOUR = 60 * MIN;
 
 // Order of records that share a timestamp: a move ends, then its visit starts, and so on.
 export const RANK = { moveEnd: 0, visitEnd: 1, path: 2, moveStart: 3, visitStart: 4 };
@@ -89,12 +90,21 @@ function addVisit(out, start, end, pos, name, semanticType) {
   out.visits.push({ start, end, lat: pos.lat, lng: pos.lng, name: name || null, place: placeKind(semanticType) });
 }
 
-function addActivity(out, start, end, from, to, type) {
+/**
+ * Phones sometimes log a long stay as one activity, such as a day-long walk of a few blocks. Only
+ * judged by the distance in the file: a long hike can end right where it began.
+ */
+function isMostlyStay(start, end, meters) {
+  const hours = (end - start) / HOUR;
+  return hours > 3 && meters != null && Number(meters) / 1000 / hours < 0.5;
+}
+
+function addActivity(out, start, end, from, to, type, meters) {
   if (!Number.isFinite(start) || !(end >= start)) return;
   addPoint(out, start, from, RANK.moveStart);
   addPoint(out, end, to, RANK.moveEnd);
   const mode = normalizeMode(type);
-  if (mode) out.activities.push({ start, end, mode });
+  if (mode && !isMostlyStay(start, end, meters)) out.activities.push({ start, end, mode });
 }
 
 /** Phone exports: Android `{semanticSegments: [...]}` and iOS `[...]`. */
@@ -116,7 +126,7 @@ function parseSegments(segments, out) {
     }
     if (s.activity) {
       const a = s.activity;
-      addActivity(out, start, end, parseLatLng(a.start), parseLatLng(a.end), a.topCandidate?.type);
+      addActivity(out, start, end, parseLatLng(a.start), parseLatLng(a.end), a.topCandidate?.type, a.distanceMeters);
     }
   }
 }
@@ -146,7 +156,7 @@ function parseTimelineObjects(objects, out) {
       const a = o.activitySegment;
       const start = startOf(a.duration);
       const end = endOf(a.duration);
-      addActivity(out, start, end, parseLatLng(a.startLocation), parseLatLng(a.endLocation), a.activityType);
+      addActivity(out, start, end, parseLatLng(a.startLocation), parseLatLng(a.endLocation), a.activityType, a.distance);
 
       const raw = a.simplifiedRawPath?.points ?? [];
       const way = a.waypointPath?.waypoints ?? a.transitPath?.transitStops ?? [];
@@ -166,6 +176,13 @@ function parseRecords(locations, out) {
     if (Number(l?.accuracy) > 500) continue;
     addPoint(out, parseTime(l?.timestamp ?? l?.timestampMs), parseLatLng(l));
   }
+}
+
+/** Whether text that failed to parse as JSON looks like the first part of a longer file. */
+export function isCutOff(text) {
+  const s = text.trim();
+  const close = { '{': '}', '[': ']' }[s[0]];
+  return close !== undefined && s[s.length - 1] !== close;
 }
 
 export function parseTimeline(json) {

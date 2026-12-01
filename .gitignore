@@ -1,7 +1,9 @@
-# Never commit real timeline exports: block every JSON file except the app's own.
+# Never commit real timeline exports: block every JSON and text file except the app's own.
 *.[jJ][sS][oO][nN]
+*.[tT][xX][tT]
 !/package.json
 !/app/data/cities.json
+!/app/vendor/*.LICENSE.txt
 [tT]akeout*/
 *.zip
 *.tgz

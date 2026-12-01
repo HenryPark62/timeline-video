@@ -1,6 +1,6 @@
 // Parses timeline files off the main thread so large exports don't freeze the page.
 
-import { parseTimeline, mergeData } from './parser.js';
+import { isCutOff, parseTimeline, mergeData } from './parser.js';
 
 async function readJson(file) {
   let text;
@@ -12,7 +12,11 @@ async function readJson(file) {
   try {
     return JSON.parse(text);
   } catch {
-    throw new Error(`${file.name}: JSON 형식이 아니거나 파일이 손상됐어요.`);
+    throw new Error(
+      isCutOff(text)
+        ? `${file.name}: 파일이 중간에 잘렸어요. 내용을 복사해 붙여넣지 말고, 휴대폰에서 내보낸 파일 자체를 옮겨 주세요.`
+        : `${file.name}: JSON 형식이 아니거나 파일이 손상됐어요.`,
+    );
   }
 }
 

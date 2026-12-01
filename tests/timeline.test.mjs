@@ -4,10 +4,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { CityIndex, haversine, latFromY, lngFromX, mercX, mercY } from '../app/geo.js';
-import { isCutOff, mergeData, normalizeMode, offsetAt, parseLatLng, parseTimeline } from '../app/parser.js';
+import { mergeData, normalizeMode, offsetAt, parseLatLng, parseTimeline, readJson } from '../app/parser.js';
 import { buildTrack, dayStart, findHomes, findTrips, localDate, mainPlace } from '../app/track.js';
 import { buildScene, calm, durationText, scheduleTrack, steady } from '../app/scene.js';
 import { makeSample } from '../app/sample.js';
+import { Renderer } from '../app/renderer.js';
 
 const cities = new CityIndex(JSON.parse(readFileSync(new URL('../app/data/cities.json', import.meta.url), 'utf8')));
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, `${a} is not close to ${b}`);
@@ -172,23 +173,103 @@ test('files that are not a timeline are rejected', () => {
   }
 });
 
-test('cut-off files are told apart from other broken ones', () => {
-  const text = JSON.stringify([{ visit: { a: 1 } }, { visit: { a: 2 } }], null, 2);
-  for (let n = 1; n < text.length; n++) assert.ok(isCutOff(text.slice(0, n)), `cut at ${n}`);
-  for (const other of [text, `\r\n${text}\r\n`, '', 'hello', '{"a": oops}']) assert.ok(!isCutOff(other));
+test('a file cut off anywhere keeps its complete records', () => {
+  const tricky = 'a "quote", a \\\\ and ]}[{';
+  const records = [1, 2, 3].map((n) => ({ n, visit: { top: { text: tricky } }, path: [{ p: 1 }, { p: 2 }] }));
+  const layouts = [
+    [records, (json) => json],
+    [{ semanticSegments: records, rawSignals: [{ a: {} }] }, (json) => json.semanticSegments],
+  ];
+  for (const [whole, list] of layouts) {
+    for (const indent of [0, 2]) {
+      const text = JSON.stringify(whole, null, indent);
+      assert.deepEqual(readJson(`\r\n${text}\r\n`), { json: whole, cutOff: false });
+      let most = 0;
+      for (let n = 1; n < text.length; n++) {
+        const { json, cutOff } = readJson(text.slice(0, n));
+        assert.ok(cutOff, `cut at ${n}`);
+        const kept = json ? list(json) : [];
+        assert.deepEqual(kept, records.slice(0, kept.length), `cut at ${n}`);
+        assert.ok(kept.length >= most, `cut at ${n} lost a record`);
+        most = kept.length;
+      }
+      assert.equal(most, 3);
+    }
+  }
+  for (const broken of ['', 'hello', '{"a": oops}', '[{]', '[1] x']) assert.throws(() => readJson(broken), SyntaxError);
 });
 
-test('a long stay logged as an activity gets no transport mode', () => {
-  const mode = (hours, distanceMeters) => {
-    const start = Date.parse('2024-05-03T00:00:00Z');
-    const activity = { start: 'geo:37.5,127.0', end: 'geo:37.502,127.0', topCandidate: { type: 'walking' }, distanceMeters };
-    const times = { startTime: new Date(start).toISOString(), endTime: new Date(start + hours * 3600e3).toISOString() };
-    return load([{ ...times, activity }]).activities[0]?.mode ?? null;
-  };
-  assert.equal(mode(24, '400.0'), null);
-  assert.equal(mode(5, '15000.0'), 'walk'); // a long hike in a loop
-  assert.equal(mode(5, undefined), 'walk'); // no distance to judge by
-  assert.equal(mode(1, '200.0'), 'walk');
+test('a long stay logged as an activity becomes a stay and a short move', () => {
+  const start = Date.parse('2024-05-03T00:00:00Z');
+  const at = (hours) => new Date(start + hours * 3600e3).toISOString();
+  const walk = (hours, distanceMeters, ...extra) =>
+    load([
+      {
+        startTime: at(0),
+        endTime: at(hours),
+        activity: { start: 'geo:37.5,127.0', end: 'geo:37.504,127.0', topCandidate: { type: 'walking' }, distanceMeters },
+      },
+      ...extra,
+    ]);
+
+  const d = walk(24, '450.0');
+  const moved = start + 23.9 * 3600e3;
+  near(d.visits[0].end, moved, 1);
+  assert.deepEqual([d.visits.length, d.visits[0].start, d.visits[0].lat], [1, start, 37.5]);
+  assert.deepEqual([d.activities.length, d.activities[0].end, d.activities[0].mode], [1, start + 24 * 3600e3, 'walk']);
+  assert.equal(d.slow, undefined);
+  assert.deepEqual(buildTrack(d, ALL).mode, ['stay', 'walk']);
+
+  // It uses the known place nearby, with its label
+  const known = { startTime: at(30), endTime: at(31), visit: { topCandidate: { semanticType: 'Home', placeLocation: 'geo:37.501,127.0' } } };
+  const snapped = walk(24, '450.0', known);
+  assert.deepEqual([snapped.visits[0].lat, snapped.visits[0].place], [37.501, 'home']);
+  near(buildTrack(snapped, { from: start, to: start + 24 * 3600e3 }).totalKm, 0.334, 0.01); // no detour
+
+  // Real trips stay trips
+  for (const real of [walk(5, '15000.0'), walk(5, undefined), walk(1, '200.0')]) {
+    assert.deepEqual([real.visits.length, real.activities[0].mode, real.activities[0].start], [0, 'walk', start]);
+  }
+  const elsewhere = { startTime: at(0), endTime: at(24), timelinePath: [{ point: 'geo:37.6,127.0', durationMinutesOffsetFromStartTime: '600' }] };
+  const trip = walk(24, '450.0', elsewhere);
+  assert.deepEqual([trip.visits.length, trip.activities.length], [0, 0]);
+  assert.ok(buildTrack(trip, ALL).totalKm > 20);
+});
+
+test('homes are guessed from local nights', () => {
+  const H = 3600e3;
+  const from = Date.parse('2024-05-03T00:00:00+09:00');
+  const visit = (day, a, b, lat) => ({ start: from + (day * 24 + a) * H, end: from + (day * 24 + b) * H, lat, lng: 127, name: null, place: null });
+  const offsets = [[from, 540]];
+  const guess = (visits) => findHomes(visits, offsets).map((h) => Math.round(h.lat * 1000) / 1000);
+  const days = (n, first = 0) => Array.from({ length: n }, (_, i) => i + first);
+
+  // Short nights at home, long days at work
+  const week = days(8).flatMap((day) => [visit(day, 0, 5, 37.5), visit(day, 8, 23, 37.6)]);
+  assert.deepEqual(guess(week), [37.5]);
+  // One night can be split into two short stays
+  assert.deepEqual(guess(days(6).flatMap((day) => [visit(day, 0, 2, 37.5), visit(day, 3, 5, 37.5)])), [37.5]);
+  // A poor first fix, 300 m off, hardly moves the home
+  const poor = findHomes([visit(0, 0, 1, 37.5027), ...days(9, 1).map((day) => visit(day, 0, 8, 37.5))], offsets);
+  assert.ok(haversine(poor[0].lat, poor[0].lng, 37.5, 127) < 0.01);
+  // Not a four-night trip, and not a one-week hotel in a longer file
+  assert.deepEqual(guess(days(4).map((day) => visit(day, 0, 8, 35))), []);
+  assert.deepEqual(guess([...days(20).map((day) => visit(day, 0, 7, 37.5)), ...days(7, 20).map((day) => visit(day, 0, 8, 35))]), [37.5]);
+  // Everyone who moved house in a long file has two homes
+  assert.deepEqual(guess([...days(200).map((day) => visit(day, 0, 7, 37.5)), ...days(40, 200).map((day) => visit(day, 0, 7, 36))]), [37.5, 36]);
+  // Google's own label wins
+  assert.deepEqual(guess([...week, { ...visit(9, 10, 11, 33), place: 'home' }]), [33]);
+});
+
+test('unmarked sample data: the home is guessed and hidden', () => {
+  const d = load(makeSample());
+  const real = findHomes(d.visits, d.offsets)[0];
+  d.visits = d.visits.map((v) => ({ ...v, place: null }));
+  const homes = findHomes(d.visits, d.offsets);
+  assert.equal(homes.length, 1);
+  assert.ok(haversine(homes[0].lat, homes[0].lng, real.lat, real.lng) < 0.05);
+  const track = buildTrack(d, { ...ALL, homes, homeShift: 2 });
+  assert.ok(Math.min(...track.latlng.map(([a, b]) => haversine(a, b, real.lat, real.lng))) > 0.35);
 });
 
 test('loading the same file twice changes nothing', () => {
@@ -324,6 +405,7 @@ test('a jump between two records is a gap, not travel', () => {
     assert.deepEqual([...new Set(track.mode)], ['stay', 'gap', 'walk'], `${km} km`);
     near(track.totalKm, 1.11, 0.01);
     near(track.drawn.at(-1), km + 1.11, 0.5);
+    assert.equal(track.drawn.length, track.km.length);
   }
   for (const d of [jump(1.5), jump(50, 3600)]) assert.ok(!buildTrack(d, ALL).mode.includes('gap'));
 });
@@ -436,6 +518,31 @@ test('the final frame shows the whole distance', () => {
   near(last.km, track.totalKm, 1e-6);
   assert.equal(last.progress, 1);
   assert.equal(scene.stats.countries, 2);
+});
+
+test('separate stretches without a transport mode are not joined by a line', () => {
+  const lines = [];
+  globalThis.Path2D = class {
+    moveTo(x, y) {
+      this.at = [x, y];
+    }
+    lineTo(x, y) {
+      if (this.at) lines.push([this.at[0], x]);
+      this.at = [x, y];
+    }
+  };
+  try {
+    // Unknown, a stay, walking far away, a stay, unknown again
+    const track = { x: [0.1, 0.101, 0.101, 0.5, 0.5, 0.501], y: [0, 0, 0, 0, 0, 0], mode: [null, 'stay', 'walk', 'stay', null] };
+    const g = { zoom: 12, u: 1, W: 1000, H: 1000, px: (x) => x * 1000, py: () => 500 };
+    const renderer = Object.create(Renderer.prototype);
+    renderer.trailPaths({ track }, { leg: 4, x: 0.501, y: 0 }, g, 0);
+    const long = lines.filter(([a, b]) => Math.abs(a - b) > 50);
+    assert.equal(lines.length, 3);
+    assert.deepEqual(long, [[101, 500]]); // only the walk itself
+  } finally {
+    delete globalThis.Path2D;
+  }
 });
 
 test('helpers', () => {

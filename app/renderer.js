@@ -206,14 +206,14 @@ export class Renderer {
     const { idx, chunks } = this.level(scene, g.zoom);
     const pad = 40 * g.u;
     const paths = new Map();
-    let pen = null; // mode of the sub-path being extended
+    let pen; // mode of the line being extended; undefined when there is none, as null is a mode
     for (const c of chunks) {
       if (idx[c.a] > s.leg) break;
       if (idx[c.b] < from) continue;
       const hidden =
         g.px(c.x1) < -pad || g.px(c.x0) > g.W + pad || g.py(c.y1) < -pad || g.py(c.y0) > g.H + pad;
       if (hidden) {
-        pen = null;
+        pen = undefined;
         continue;
       }
       for (let k = c.a; k < c.b; k++) {
@@ -222,7 +222,7 @@ export class Renderer {
         if (idx[k + 1] <= from) continue;
         const m = mode[i];
         if (m === 'stay') {
-          pen = null;
+          pen = undefined;
           continue;
         }
         if (!paths.has(m)) paths.set(m, new Path2D());

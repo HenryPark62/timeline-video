@@ -21,7 +21,8 @@ export const ease = (p) => {
 /**
  * Seconds of video at which each track point is reached.
  * Time grows with distance^0.35 per stretch, so a 9,000 km flight doesn't swallow the
- * walks around it, and each stay becomes a short pause however long it lasted.
+ * walks around it, and each stay becomes a short pause however long it lasted. Gaps get
+ * half the time, since there is little to see.
  */
 export function scheduleTrack(track, seconds) {
   const { mode, drawn, t } = track;
@@ -41,7 +42,8 @@ export function scheduleTrack(track, seconds) {
     let j = i;
     while (j < legs && mode[j] === mode[i]) j++;
     const dist = drawn[j] - drawn[i];
-    const w = dist ** 0.35 * Math.min(1, dist / 0.3); // near-zero stretches get near-zero time
+    // Near-zero stretches get near-zero time.
+    const w = dist ** 0.35 * Math.min(1, dist / 0.3) * (mode[i] === 'gap' ? 0.5 : 1);
     for (let k = i; k < j; k++) weight[k] = dist > 0 ? (w * (drawn[k + 1] - drawn[k])) / dist : 0;
     moveTotal += w;
     i = j;

@@ -18,6 +18,7 @@ for (const s of LENGTHS) el.seconds.add(new Option(s < 60 ? `${s}초` : `${s / 6
 
 let data = null;
 let homes = [];
+let homesFrom = 'google'; // or 'guess' or 'user'
 let cities = null;
 let scene = null;
 let renderer = null;
@@ -54,7 +55,7 @@ function parseFiles(files) {
   return new Promise((resolve, reject) => {
     worker.onmessage = ({ data: msg }) => {
       if (msg.type === 'progress') el.fileNote.textContent = `${msg.name} 읽는 중…`;
-      if (msg.type === 'done') resolve(msg.data);
+      if (msg.type === 'done') resolve(msg);
       if (msg.type === 'error') reject(new Error(msg.message));
     };
     worker.onerror = () => reject(new Error('파일이 너무 커서 처리하지 못했어요.'));
@@ -79,8 +80,14 @@ async function load(files) {
     el.file.value = ''; // so the same file can be chosen again
   }
 
-  data = parsed;
-  homes = findHomes(data.visits);
+  data = parsed.data;
+  homes = findHomes(data.visits, data.offsets);
+  homesFrom = data.visits.some((v) => v.place === 'home') ? 'google' : 'guess';
+  el.hideHome.checked = true; // hidden by default for every new file
+  showError(
+    el.fileWarn,
+    parsed.cutOff ? '파일이 중간에 잘려 있어서 온전한 기록만 불러왔어요. 잘린 뒷부분의 이동은 영상에 나오지 않아요.' : '',
+  );
   const [first, last] = dataRange();
   el.fileTitle.textContent = files.length === 1 ? files[0].name : `파일 ${files.length}개`;
   el.fileNote.textContent = `${first} – ${last} · 다른 파일로 바꾸려면 누르세요`;
@@ -93,13 +100,34 @@ async function load(files) {
   const trips = showTrips();
   el.guide.hidden = true;
   for (const node of [el.settings, el.actions, el.stage]) node.hidden = false;
-  if (trips.length) selectTrip(trips[0], el.trips.firstElementChild);
-  else selectDays(7, el.ranges.querySelector('[data-days="7"]'));
+  selectBest(trips);
+}
+
+/** Start with a period that makes a good video, so nothing needs to be set by hand. */
+function selectBest(trips) {
+  const recorded = (from, to) => {
+    const track = trackFor(from, to);
+    return track ? { km: track.totalKm, share: track.totalKm / track.drawn[track.drawn.length - 1] } : { km: 0, share: 0 };
+  };
+  // The newest trip, unless most of it is missing
+  const trip = trips.findIndex((t) => {
+    const r = recorded(localDate(t.start, data.offsets), localDate(t.end, data.offsets));
+    return r.km >= 5 && r.share >= 0.5;
+  });
+  if (trip >= 0) return selectTrip(trips[trip], el.trips.children[trip]);
+
+  // Otherwise all of a short file, or the shortest recent period with enough movement
+  const [first, last] = dataRange();
+  const days = (Date.parse(last) - Date.parse(first)) / DAY + 1;
+  const choices = days <= 60 ? [0] : [30, 365, 0];
+  const best = choices.find((n) => !n || recorded(...lastDays(n)).km >= 5);
+  selectDays(best, el.ranges.querySelector(`[data-days="${best}"]`));
 }
 
 function showHomeState() {
+  const guess = homesFrom === 'guess' ? '자주 머문 곳을 보고 추정한 ' : '';
   el.homeNote.textContent = homes.length
-    ? `집 ${homes.length}곳 주변 약 1km 안의 경로를 다른 지점 하나로 뭉쳐서 보여줘요. 회사나 학교는 숨기지 않아요.`
+    ? `${guess}집 ${homes.length}곳 주변 약 1km 안의 경로를 다른 지점 하나로 뭉쳐서 보여줘요.${guess && ' 맞는지 아래에서 확인해 주세요.'} 회사나 학교는 숨기지 않아요.`
     : '기록에서 집을 찾지 못해 지금은 숨길 수 없어요. 아래에서 집을 지정해 주세요.';
   el.hideHome.disabled = !homes.length;
   el.pickHome.textContent = homes.length ? '지도에서 집 확인하거나 바꾸기' : '지도에서 집 지정하기';
@@ -122,6 +150,7 @@ el.pickHome.addEventListener('click', async () => {
   }
   if (!chosen) return;
   homes = chosen;
+  homesFrom = 'user';
   if (homes.length) el.hideHome.checked = true;
   showHomeState();
   showTrips();
@@ -195,10 +224,15 @@ function selectTrip(trip, button) {
   setDates(localDate(trip.start, data.offsets), localDate(trip.end, data.offsets), button, title);
 }
 
-function selectDays(days, button) {
+/** First and last date of the newest `days` days; 0 means everything. */
+function lastDays(days) {
   const [first, last] = dataRange();
   const start = new Date(Date.parse(last) - (days - 1) * DAY).toISOString().slice(0, 10);
-  setDates(days && start > first ? start : first, last, button, '');
+  return [days && start > first ? start : first, last];
+}
+
+function selectDays(days, button) {
+  setDates(...lastDays(days), button, '');
 }
 
 for (const button of el.ranges.children) {
@@ -243,6 +277,16 @@ function failScene(message) {
   updateControls();
 }
 
+function trackFor(from, to) {
+  const nextDay = new Date(Date.parse(to) + DAY).toISOString().slice(0, 10);
+  return buildTrack(data, {
+    from: dayStart(from, data.offsets),
+    to: dayStart(nextDay, data.offsets) - 1,
+    homes,
+    homeShift: el.hideHome.checked && homes.length ? homeShift() : null,
+  });
+}
+
 let buildId = 0;
 
 async function rebuild() {
@@ -252,13 +296,7 @@ async function rebuild() {
   if (!el.from.value || !el.to.value) return failScene('시작일과 종료일을 골라 주세요.');
   if (el.from.value > el.to.value) return failScene('종료일이 시작일보다 빨라요.');
 
-  const nextDay = new Date(Date.parse(el.to.value) + DAY).toISOString().slice(0, 10);
-  const track = buildTrack(data, {
-    from: dayStart(el.from.value, data.offsets),
-    to: dayStart(nextDay, data.offsets) - 1,
-    homes,
-    homeShift: el.hideHome.checked && homes.length ? homeShift() : null,
-  });
+  const track = trackFor(el.from.value, el.to.value);
   if (!track) return failScene('이 기간에는 이동 기록이 없어요. 기간을 바꿔 보세요.');
 
   const suggested = suggestSeconds(track, LENGTHS);

@@ -69,7 +69,8 @@ export function parseTime(v) {
   return Date.parse(v);
 }
 
-const emptyData = () => ({ points: [], visits: [], activities: [], offsets: [] });
+// `slow` only exists until mergeData() has dealt with it.
+const emptyData = () => ({ points: [], visits: [], activities: [], offsets: [], slow: [] });
 
 function addOffset(out, t, raw, explicitMinutes) {
   if (!Number.isFinite(t)) return;
@@ -104,7 +105,11 @@ function addActivity(out, start, end, from, to, type, meters) {
   addPoint(out, start, from, RANK.moveStart);
   addPoint(out, end, to, RANK.moveEnd);
   const mode = normalizeMode(type);
-  if (mode && !isMostlyStay(start, end, meters)) out.activities.push({ start, end, mode });
+  if (isMostlyStay(start, end, meters)) {
+    if (from && to) out.slow.push({ start, end, from, to, mode, km: Number(meters) / 1000 });
+  } else if (mode) {
+    out.activities.push({ start, end, mode });
+  }
 }
 
 /** Phone exports: Android `{semanticSegments: [...]}` and iOS `[...]`. */
@@ -178,11 +183,50 @@ function parseRecords(locations, out) {
   }
 }
 
-/** Whether text that failed to parse as JSON looks like the first part of a longer file. */
-export function isCutOff(text) {
-  const s = text.trim();
-  const close = { '{': '}', '[': ']' }[s[0]];
-  return close !== undefined && s[s.length - 1] !== close;
+/**
+ * Where the last complete record ends in JSON that stops halfway, and the brackets that
+ * would close it there. Null when the text is broken in some other way.
+ */
+function findCut(text) {
+  const open = []; // the closing brackets still needed, innermost last
+  let end = 0;
+  let closers = '';
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === '\\') i++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') {
+      inString = true;
+    } else if (c === '{') {
+      open.push('}');
+    } else if (c === '[') {
+      open.push(']');
+    } else if (c === '}' || c === ']') {
+      if (open.pop() !== c || !open.length) return null;
+      // Records are the items of a top-level list, or of a list directly inside an object.
+      if (c === '}' && open.length <= 2 && open[open.length - 1] === ']') {
+        end = i + 1;
+        closers = [...open].reverse().join('');
+      }
+    }
+  }
+  return open.length ? { end, closers } : null;
+}
+
+/**
+ * Parse JSON, keeping the complete records of a file that was cut off. Throws when the
+ * text is broken in another way. json is undefined when no record is complete.
+ */
+export function readJson(text) {
+  try {
+    return { json: JSON.parse(text), cutOff: false };
+  } catch (err) {
+    const cut = findCut(text);
+    if (!cut) throw err;
+    return { json: cut.end ? JSON.parse(text.slice(0, cut.end) + cut.closers) : undefined, cutOff: true };
+  }
 }
 
 export function parseTimeline(json) {
@@ -228,6 +272,51 @@ export function detectStays(points, radiusKm = 0.15, minMs = 20 * MIN) {
   return visits;
 }
 
+/**
+ * Turn each slow activity into a stay where it starts and a short move at the end: phones
+ * that miss a visit add its time to the next move. Left alone, without a transport mode,
+ * when the path shows a trip somewhere else in between.
+ */
+function splitSlow(data) {
+  const { points, slow } = data;
+  const known = data.visits.slice();
+  for (const s of slow) {
+    let lo = 0;
+    let hi = points.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (points[mid].t <= s.start) lo = mid + 1;
+      else hi = mid;
+    }
+    const far = (p, q) => haversine(p.lat, p.lng, q.lat, q.lng) > 1;
+    let wentElsewhere = false;
+    for (let i = lo; i < points.length && points[i].t < s.end && !wentElsewhere; i++) {
+      wentElsewhere = far(points[i], s.from) && far(points[i], s.to);
+    }
+    if (wentElsewhere) continue;
+
+    // Use the known place it started at, so one place doesn't get several pins.
+    let place = { ...s.from, name: null, place: null };
+    let nearest = 0.3;
+    for (const v of known) {
+      if (Math.abs(v.lat - s.from.lat) > 0.003) continue; // more than 0.3 km; skips the slow check
+      const d = haversine(v.lat, v.lng, s.from.lat, s.from.lng);
+      if (d < nearest) {
+        nearest = d;
+        place = v;
+      }
+    }
+    // Move its first point there too, so the detour between them isn't counted as travel.
+    for (let i = lo - 1; i >= 0 && points[i].t === s.start; i--) {
+      if (points[i].rank === RANK.moveStart) Object.assign(points[i], { lat: place.lat, lng: place.lng });
+    }
+    const speed = s.mode && s.mode !== 'walk' ? 20 : 4.5; // km/h
+    const leave = s.end - Math.max(MIN, (s.km / speed) * HOUR);
+    data.visits.push({ start: s.start, end: leave, lat: place.lat, lng: place.lng, name: place.name, place: place.place });
+    if (s.mode) data.activities.push({ start: leave, end: s.end, mode: s.mode });
+  }
+}
+
 /** Merge several parsed files, drop duplicates and overlaps, and sort everything by time. */
 export function mergeData(list) {
   const all = emptyData();
@@ -242,6 +331,8 @@ export function mergeData(list) {
   });
 
   if (!all.visits.length) all.visits = detectStays(all.points);
+  splitSlow(all);
+  delete all.slow;
   all.visits.sort((a, b) => a.start - b.start || b.end - a.end);
   const visits = [];
   for (const v of all.visits) {

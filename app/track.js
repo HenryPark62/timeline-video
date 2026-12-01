@@ -18,9 +18,16 @@ const PATH_ROUNDING_MS = 60_000; // path points are often timed to the minute
 function clusterVisits(visits) {
   const clusters = [];
   for (const v of visits) {
-    let c = clusters.find((k) => haversine(k.lat, k.lng, v.lat, v.lng) < 0.4);
-    if (!c) clusters.push((c = { lat: v.lat, lng: v.lng, ms: 0 }));
+    // Comparing latitudes first (0.4 km is 0.0036 degrees) keeps years of visits fast.
+    let c = clusters.find((k) => Math.abs(k.lat - v.lat) < 0.004 && haversine(k.lat, k.lng, v.lat, v.lng) < 0.4);
+    if (!c) clusters.push((c = { lat: v.lat, lng: v.lng, ms: 0, visits: [] }));
     c.ms += v.end - v.start;
+    c.visits.push(v);
+  }
+  // The first visit can be a poor fix, so move each centre to where the time was spent.
+  for (const c of clusters) {
+    const mean = (key) => c.visits.reduce((sum, v) => sum + v[key] * (v.end - v.start), 0) / c.ms;
+    [c.lat, c.lng] = [mean('lat'), mean('lng')];
   }
   return clusters;
 }
@@ -32,11 +39,38 @@ export function mainPlace(data) {
   return clusters.reduce((a, b) => (b.ms > a.ms ? b : a));
 }
 
-/** Homes marked by Google, or else the places where 25%+ of two or more weeks was spent. */
-export function findHomes(visits) {
+/** On how many local nights (00:00-06:00) at least 3 hours were spent at each cluster. */
+function countNights(clusters, offsets) {
+  const all = new Set();
+  const counts = clusters.map((c) => {
+    const spent = new Map();
+    for (const v of c.visits) {
+      const shift = offsetAt(offsets, v.start) * 60_000;
+      for (let night = Math.floor((v.start + shift) / DAY); night * DAY - shift < v.end; night++) {
+        const midnight = night * DAY - shift;
+        const ms = Math.min(v.end, midnight + 6 * HOUR) - Math.max(v.start, midnight);
+        if (ms > 0) spent.set(night, (spent.get(night) ?? 0) + ms);
+      }
+    }
+    const nights = [...spent].filter(([, ms]) => ms >= 3 * HOUR);
+    for (const [night] of nights) all.add(night);
+    return nights.length;
+  });
+  return { counts, total: all.size };
+}
+
+/**
+ * Homes marked by Google, or else a guess: the places slept at on 30+ nights, or on 5+
+ * nights that are a third of all nights. Without night records, the places where 25%+
+ * of two or more weeks was spent.
+ */
+export function findHomes(visits, offsets = []) {
   const marked = visits.filter((v) => v.place === 'home');
   if (marked.length) return clusterVisits(marked);
   const clusters = clusterVisits(visits);
+  const nights = countNights(clusters, offsets);
+  const slept = clusters.filter((c, i) => nights.counts[i] >= 30 || (nights.counts[i] >= 5 && nights.counts[i] * 3 >= nights.total));
+  if (slept.length) return slept;
   const total = clusters.reduce((sum, c) => sum + c.ms, 0);
   return clusters.filter((c) => c.ms >= 14 * DAY && c.ms >= total * 0.25);
 }

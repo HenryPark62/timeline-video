@@ -1,0 +1,406 @@
+import { CityIndex } from './geo.js';
+import { buildTrack, dayStart, findHomes, findTrips, localDate } from './track.js';
+import { buildScene, suggestSeconds } from './scene.js';
+import { Renderer } from './renderer.js';
+import { exportVideo } from './exporter.js';
+import { THEMES } from './themes.js';
+import { makeSample } from './sample.js';
+
+const DAY = 86_400_000;
+const LENGTHS = [15, 20, 30, 45, 60, 90, 120, 180];
+
+const el = Object.fromEntries([...document.querySelectorAll('[id]')].map((node) => [node.id, node]));
+
+for (const [id, theme] of Object.entries(THEMES)) el.theme.add(new Option(theme.name, id));
+el.seconds.add(new Option('자동', 'auto'));
+for (const s of LENGTHS) el.seconds.add(new Option(s < 60 ? `${s}초` : `${s / 60}분`.replace('1.5분', '1분 30초'), s));
+
+let data = null;
+let homes = [];
+let cities = null;
+let scene = null;
+let renderer = null;
+let position = 0; // preview position in seconds
+let playing = false;
+let dirty = false; // the preview needs to be redrawn
+let exporting = null; // AbortController while a video is being made
+let resultUrl = null;
+let mapOk = true; // whether the chosen map style could be loaded
+
+const citiesReady = fetch('data/cities.json')
+  .then((res) => {
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  })
+  .then((rows) => {
+    cities = new CityIndex(rows);
+  })
+  .catch((err) => console.error('City names unavailable:', err));
+
+function showError(node, message) {
+  node.textContent = message ?? '';
+  node.hidden = !message;
+}
+
+// --- Loading files -------------------------------------------------------------------
+
+let worker = null;
+
+function parseFiles(files) {
+  worker?.terminate(); // a newer selection replaces one still loading
+  worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  return new Promise((resolve, reject) => {
+    worker.onmessage = ({ data: msg }) => {
+      if (msg.type === 'progress') el.fileNote.textContent = `${msg.name} 읽는 중…`;
+      if (msg.type === 'done') resolve(msg.data);
+      if (msg.type === 'error') reject(new Error(msg.message));
+    };
+    worker.onerror = () => reject(new Error('파일이 너무 커서 처리하지 못했어요.'));
+    worker.postMessage(files);
+  });
+}
+
+async function load(files) {
+  if (!files.length || exporting) return;
+  showError(el.fileError);
+  const before = [el.fileTitle.textContent, el.fileNote.textContent];
+  el.fileTitle.textContent = '불러오는 중…';
+  let parsed;
+  try {
+    parsed = await parseFiles(files);
+    await citiesReady;
+  } catch (err) {
+    [el.fileTitle.textContent, el.fileNote.textContent] = before;
+    showError(el.fileError, err.message);
+    return;
+  } finally {
+    el.file.value = ''; // so the same file can be chosen again
+  }
+
+  data = parsed;
+  homes = findHomes(data.visits);
+  const [first, last] = dataRange();
+  el.fileTitle.textContent = files.length === 1 ? files[0].name : `파일 ${files.length}개`;
+  el.fileNote.textContent = `${first} – ${last} · 다른 파일로 바꾸려면 누르세요`;
+  for (const input of [el.from, el.to]) {
+    input.min = first;
+    input.max = last;
+  }
+  el.homeNote.textContent = homes.length
+    ? '집 주변 약 1km 안의 경로를 다른 지점 하나로 뭉쳐서 보여줘요. 회사나 학교는 숨기지 않아요.'
+    : '기록에서 집 위치를 찾지 못해서 숨길 수 없어요. 공유하기 전에 영상을 확인해 주세요.';
+  el.hideHome.disabled = !homes.length;
+
+  const trips = showTrips();
+  el.guide.hidden = true;
+  for (const node of [el.settings, el.actions, el.stage]) node.hidden = false;
+  if (trips.length) selectTrip(trips[0], el.trips.firstElementChild);
+  else selectDays(7, el.ranges.querySelector('[data-days="7"]'));
+}
+
+function dataRange() {
+  let first = Infinity;
+  let last = -Infinity;
+  if (data.points.length) {
+    first = data.points[0].t;
+    last = data.points[data.points.length - 1].t;
+  }
+  if (data.visits.length) {
+    first = Math.min(first, data.visits[0].start);
+    last = Math.max(last, data.visits[data.visits.length - 1].end);
+  }
+  return [localDate(first, data.offsets), localDate(last, data.offsets)];
+}
+
+el.file.addEventListener('change', () => load([...el.file.files]));
+el.sample.addEventListener('click', () => {
+  load([new File([JSON.stringify(makeSample())], '예시 데이터', { type: 'application/json' })]);
+});
+for (const type of ['dragover', 'dragleave', 'drop']) {
+  document.addEventListener(type, (e) => {
+    e.preventDefault();
+    el.drop.classList.toggle('over', type === 'dragover');
+    if (type === 'drop') load([...e.dataTransfer.files]);
+  });
+}
+
+// --- Period --------------------------------------------------------------------------
+
+function markPressed(button) {
+  for (const b of document.querySelectorAll('.trips button, .chips button')) {
+    b.setAttribute('aria-pressed', String(b === button));
+  }
+}
+
+function showTrips() {
+  const trips = findTrips(data, homes, cities);
+  el.tripBox.hidden = !trips.length;
+  el.trips.replaceChildren(
+    ...trips.map((trip) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      const when = document.createElement('span');
+      const [a, b] = [localDate(trip.start, data.offsets), localDate(trip.end, data.offsets)];
+      when.textContent = a === b ? a : `${a} – ${b.slice(a.slice(0, 4) === b.slice(0, 4) ? 5 : 0)}`;
+      button.append(trip.names.join(' · ') || '여행', when);
+      button.addEventListener('click', () => selectTrip(trip, button));
+      return button;
+    }),
+  );
+  return trips;
+}
+
+function setDates(from, to, button, title) {
+  el.from.value = from;
+  el.to.value = to;
+  el.title.value = title;
+  markPressed(button);
+  position = 0;
+  rebuild();
+}
+
+function selectTrip(trip, button) {
+  const title = trip.names.length ? `${trip.names[0]} 여행` : '';
+  setDates(localDate(trip.start, data.offsets), localDate(trip.end, data.offsets), button, title);
+}
+
+function selectDays(days, button) {
+  const [first, last] = dataRange();
+  const start = new Date(Date.parse(last) - (days - 1) * DAY).toISOString().slice(0, 10);
+  setDates(days && start > first ? start : first, last, button, '');
+}
+
+for (const button of el.ranges.children) {
+  button.addEventListener('click', () => selectDays(Number(button.dataset.days), button));
+}
+for (const input of [el.from, el.to]) {
+  input.addEventListener('change', () => {
+    markPressed(null);
+    position = 0;
+    rebuild();
+  });
+}
+
+// --- Scene ---------------------------------------------------------------------------
+
+/**
+ * Kept between videos: if the hidden zone moved, videos could be compared to find the home.
+ * A cookie, because localStorage would start over whenever the local server uses another port.
+ * No `path`, so it stays in this app's folder and other pages on the same host don't get it.
+ */
+function homeShift() {
+  let angle = Number.parseFloat(document.cookie.match(/(?:^|; )homeShift=([\d.]+)/)?.[1]);
+  if (!Number.isFinite(angle)) angle = Math.random() * Math.PI * 2;
+  document.cookie = `homeShift=${angle.toFixed(6)}; max-age=34560000; SameSite=Strict`; // renewed on every use
+  return angle;
+}
+
+function videoSize() {
+  const short = Number(el.quality.value);
+  const [a, b] = el.aspect.value.split(':').map(Number);
+  const long = Math.round((short * Math.max(a, b)) / Math.min(a, b) / 2) * 2;
+  return a >= b ? [long, short] : [short, long];
+}
+
+function failScene(message) {
+  scene = null;
+  playing = false;
+  showError(el.sceneError, message);
+  el.make.disabled = true;
+  el.play.disabled = true;
+  el.seek.disabled = true;
+  updateControls();
+}
+
+let buildId = 0;
+
+async function rebuild() {
+  if (!data || exporting) return;
+  const id = ++buildId;
+  showEditor();
+  if (!el.from.value || !el.to.value) return failScene('시작일과 종료일을 골라 주세요.');
+  if (el.from.value > el.to.value) return failScene('종료일이 시작일보다 빨라요.');
+
+  const nextDay = new Date(Date.parse(el.to.value) + DAY).toISOString().slice(0, 10);
+  const track = buildTrack(data, {
+    from: dayStart(el.from.value, data.offsets),
+    to: dayStart(nextDay, data.offsets) - 1,
+    homes,
+    homeShift: el.hideHome.checked && homes.length ? homeShift() : null,
+  });
+  if (!track) return failScene('이 기간에는 이동 기록이 없어요. 기간을 바꿔 보세요.');
+
+  const suggested = suggestSeconds(track, LENGTHS);
+  el.seconds.options[0].text = `자동 (${el.seconds.querySelector(`[value="${suggested}"]`).text})`;
+  const [width, height] = videoSize();
+  const view = Renderer.viewSize(width, height);
+  const fixed = el.camera.value === 'fixed';
+  const built = buildScene(track, data, cities, {
+    seconds: el.seconds.value === 'auto' ? suggested : Number(el.seconds.value),
+    fps: Number(el.fps.value),
+    width: view.width,
+    height: view.height,
+    camera: fixed ? 'fixed' : 'follow',
+    maxZoom: fixed ? 14 : Number(el.camera.value),
+    title: el.title.value.trim(),
+  });
+
+  if (!renderer) {
+    await document.fonts.load('700 40px Pretendard', '가A1');
+    if (!renderer) renderer = new Renderer(el.canvas, document.body);
+  }
+  const themeOk = await renderer.setTheme(el.theme.value);
+  if (id !== buildId) return; // settings changed again while the map style was loading
+  mapOk = themeOk;
+  showError(el.mapWarn, mapOk ? '' : '지도를 불러오지 못했어요. 인터넷 연결을 확인해 주세요. 지금 만들면 배경 없이 경로만 나와요.');
+  renderer.lineColor = el.colorMode.value === 'mode' ? 'mode' : el.color.value;
+  renderer.setSize(width, height);
+
+  scene = built;
+  position = Math.min(position, scene.seconds);
+  el.seek.max = scene.totalFrames - 1;
+  showError(el.sceneError);
+  for (const node of [el.make, el.play, el.seek]) node.disabled = false;
+  dirty = true;
+  updateControls();
+}
+
+let titleTimer = 0;
+el.title.addEventListener('input', () => {
+  clearTimeout(titleTimer);
+  titleTimer = setTimeout(rebuild, 300);
+});
+for (const input of [el.aspect, el.seconds, el.quality, el.fps, el.theme, el.camera, el.colorMode, el.color, el.hideHome]) {
+  input.addEventListener('change', () => {
+    el.color.disabled = el.colorMode.value === 'mode';
+    rebuild();
+  });
+}
+
+// --- Preview -------------------------------------------------------------------------
+
+const timeText = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const currentFrame = () => Math.min(scene.totalFrames - 1, Math.floor(position * scene.fps));
+
+function updateControls() {
+  el.play.textContent = playing ? '❚❚' : '▶';
+  el.play.setAttribute('aria-label', playing ? '일시정지' : '재생');
+  el.seek.value = scene ? currentFrame() : 0;
+  el.clock.textContent = scene ? `${timeText(position)} / ${timeText(scene.seconds)}` : '';
+}
+
+let lastTick = 0;
+let redrawUntil = 0; // keep drawing a little after the last change, while labels fade in
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  const elapsed = Math.min(100, now - lastTick);
+  lastTick = now;
+  if (!scene || exporting || !el.result.hidden) return;
+  if (playing) {
+    position += elapsed / 1000;
+    if (position >= scene.seconds) {
+      position = scene.seconds;
+      playing = false;
+    }
+    dirty = true;
+    updateControls();
+  }
+  if (dirty || !renderer.mapReady()) redrawUntil = now + 500;
+  if (now > redrawUntil) return;
+  dirty = false;
+  renderer.draw(scene, currentFrame(), { elapsed });
+}
+requestAnimationFrame(tick);
+
+el.play.addEventListener('click', () => {
+  if (!playing && position >= scene.seconds) position = 0;
+  playing = !playing;
+  updateControls();
+});
+el.seek.addEventListener('input', () => {
+  playing = false;
+  position = Number(el.seek.value) / scene.fps;
+  dirty = true;
+  updateControls();
+});
+
+// --- Export --------------------------------------------------------------------------
+
+function showEditor() {
+  el.result.pause();
+  el.result.hidden = true;
+  el.done.hidden = true;
+  el.canvas.hidden = false;
+  el.controls.hidden = false;
+  dirty = true;
+}
+
+function setExporting(active) {
+  for (const input of document.querySelectorAll('.panel input, .panel select, .panel section button, .controls button, #seek')) {
+    if (active) {
+      input.dataset.wasDisabled = String(input.disabled);
+      input.disabled = true;
+    } else {
+      input.disabled = input.dataset.wasDisabled === 'true';
+    }
+  }
+  el.make.hidden = active;
+  el.cancel.hidden = !active;
+  el.progress.hidden = !active;
+}
+
+el.make.addEventListener('click', async () => {
+  clearTimeout(titleTimer);
+  await rebuild(); // pick up a title typed just now
+  if (!scene || exporting) return;
+  showError(el.sceneError);
+  playing = false;
+  exporting = new AbortController();
+  el.bar.style.width = '0';
+  el.progressText.textContent = '지도를 불러오는 중…';
+  setExporting(true);
+  const started = performance.now();
+
+  try {
+    const { blob, mapErrors } = await exportVideo(renderer, scene, {
+      signal: exporting.signal,
+      onProgress(done, total) {
+        el.bar.style.width = `${(done / total) * 100}%`;
+        const left = ((performance.now() - started) / done) * (total - done);
+        el.progressText.textContent =
+          done < 30
+            ? '만드는 중…'
+            : `${Math.floor((done / total) * 100)}% · 약 ${timeText(Math.ceil(left / 1000))} 남음`;
+      },
+    });
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+    resultUrl = URL.createObjectURL(blob);
+    el.result.src = resultUrl;
+    el.download.href = resultUrl;
+    el.download.download = `타임라인_${el.from.value}_${el.to.value}.mp4`;
+    el.doneText.textContent = `완성! (${(blob.size / 1e6).toFixed(1)}MB)`;
+    if (!mapOk) showError(el.mapWarn, '지도를 불러오지 못해서 배경 없이 경로만 나왔어요. 인터넷에 연결한 뒤 다시 만들어 보세요.');
+    else showError(el.mapWarn, mapErrors ? '지도 일부를 불러오지 못했어요. 영상에 빈 곳이 있으면 다시 만들어 보세요.' : '');
+    el.canvas.hidden = true;
+    el.controls.hidden = true;
+    el.result.hidden = false;
+    el.done.hidden = false;
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      console.error(err);
+      showError(el.sceneError, `영상을 만들지 못했어요: ${err.message}`);
+    }
+  } finally {
+    exporting = null;
+    setExporting(false);
+    dirty = true;
+    updateControls();
+  }
+});
+
+el.cancel.addEventListener('click', () => exporting?.abort());
+el.back.addEventListener('click', showEditor);
+window.addEventListener('beforeunload', (e) => {
+  if (exporting) e.preventDefault();
+});

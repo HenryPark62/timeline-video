@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>타임라인 영상 만들기</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M5 25C12 25 9 8 17 8s4 11 10 11' fill='none' stroke='%23ff5a36' stroke-width='4' stroke-linecap='round'/><circle cx='27' cy='19' r='4' fill='%2314161a'/></svg>">
+  <link rel="stylesheet" href="vendor/maplibre-gl.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside class="panel">
+    <header>
+      <h1>타임라인 영상 만들기</h1>
+      <p>위치 기록은 서버로 보내지 않고 이 브라우저 안에서만 처리해요. 화면에 보이는 구역의 지도는 인터넷에서 받아와요.</p>
+      <details>
+        <summary>개인정보와 데이터 출처</summary>
+        <ul>
+          <li>지도 서버(OpenFreeMap, 위성 지도는 EOX)는 접속한 IP 주소와 요청한 지역을 알 수 있어요.</li>
+          <li>github.io 주소로 접속하면 GitHub에도 IP 주소 같은 접속 기록이 남을 수 있어요.</li>
+          <li>집 위치 숨기기는 동네나 회사, 학교까지 가려 주지 않아요. 공유하기 전에 영상을 꼭 확인하세요. 숨길 방향을 계속 같게 유지하려고 쿠키를 하나 저장해요.</li>
+          <li>위성 지도는 비상업적 용도로만 쓸 수 있어요(<a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.ko">CC BY-NC-SA 4.0</a>). 영상 속 지도 출처 표시는 지우지 마세요.</li>
+        </ul>
+        <ul>
+          <li>지도: <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap 기여자</a>, <a href="https://openmaptiles.org/">© OpenMapTiles</a>, <a href="https://openfreemap.org/">OpenFreeMap</a></li>
+          <li>위성 지도: <a href="https://s2maps.eu/">Sentinel-2 cloudless</a> by <a href="https://eox.at/">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2020)</li>
+          <li>도시 이름: <a href="https://www.geonames.org/">GeoNames</a> (<a href="https://creativecommons.org/licenses/by/4.0/deed.ko">CC BY 4.0</a>), 필요한 항목만 골라 한국어 이름 일부 수정</li>
+          <li>오픈소스: <a href="https://github.com/maplibre/maplibre-gl-js">MapLibre GL JS</a> (<a href="vendor/maplibre-gl.LICENSE.txt">라이선스</a>), <a href="https://github.com/Vanilagy/mediabunny">Mediabunny</a> (<a href="vendor/mediabunny.LICENSE.txt">라이선스</a>), <a href="https://github.com/orioncactus/pretendard">Pretendard</a> (<a href="vendor/Pretendard.LICENSE.txt">라이선스</a>)</li>
+        </ul>
+      </details>
+    </header>
+
+    <section>
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept=".json,application/json" multiple>
+        <strong id="fileTitle">타임라인 JSON 파일 선택</strong>
+        <span id="fileNote">여기로 끌어다 놓아도 돼요</span>
+      </label>
+      <p class="error" id="fileError" role="alert" hidden></p>
+      <button type="button" class="link" id="sample">예시 데이터로 먼저 해보기</button>
+    </section>
+
+    <div id="settings" hidden>
+      <section>
+        <h2>기간</h2>
+        <div id="tripBox">
+          <p class="hint">찾은 여행</p>
+          <div class="trips" id="trips"></div>
+        </div>
+        <div class="chips" id="ranges">
+          <button type="button" data-days="7">최근 7일</button>
+          <button type="button" data-days="30">최근 30일</button>
+          <button type="button" data-days="365">최근 1년</button>
+          <button type="button" data-days="0">전체</button>
+        </div>
+        <div class="row">
+          <label>시작일<input type="date" id="from"></label>
+          <label>종료일<input type="date" id="to"></label>
+        </div>
+      </section>
+
+      <section>
+        <h2>영상</h2>
+        <label>제목<input type="text" id="title" maxlength="40" placeholder="비워 두면 날짜만 나와요"></label>
+        <div class="row">
+          <label>화면 비율
+            <select id="aspect">
+              <option value="16:9">가로 16:9</option>
+              <option value="9:16">세로 9:16</option>
+              <option value="1:1">정사각형 1:1</option>
+            </select>
+          </label>
+          <label>길이<select id="seconds"></select></label>
+        </div>
+        <div class="row">
+          <label>화질
+            <select id="quality">
+              <option value="720">720p</option>
+              <option value="1080" selected>1080p</option>
+              <option value="1440">1440p</option>
+            </select>
+          </label>
+          <label>프레임
+            <select id="fps">
+              <option value="30">30fps</option>
+              <option value="60">60fps</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <section>
+        <h2>지도</h2>
+        <div class="row">
+          <label>지도 스타일<select id="theme"></select></label>
+          <label>카메라
+            <select id="camera">
+              <option value="13.5">따라가기</option>
+              <option value="15.5">가까이 따라가기</option>
+              <option value="10.5">멀리서 따라가기</option>
+              <option value="fixed">전체 경로 고정</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <label>경로 색
+            <select id="colorMode">
+              <option value="mode">이동수단별</option>
+              <option value="single">한 가지 색</option>
+            </select>
+          </label>
+          <label>색상<input type="color" id="color" value="#ff5a36" disabled></label>
+        </div>
+        <label class="check"><input type="checkbox" id="hideHome" checked><span>집 위치 숨기기<small id="homeNote"></small></span></label>
+      </section>
+    </div>
+
+    <footer id="actions" hidden>
+      <p class="error" id="sceneError" role="alert" hidden></p>
+      <div id="progress" hidden>
+        <div class="bar"><i id="bar"></i></div>
+        <p class="hint" id="progressText" aria-live="polite"></p>
+      </div>
+      <button type="button" class="primary" id="make">MP4 영상 만들기</button>
+      <button type="button" class="secondary" id="cancel" hidden>취소</button>
+    </footer>
+  </aside>
+
+  <main>
+    <div class="guide" id="guide">
+      <h2>타임라인 파일 내보내기</h2>
+      <dl>
+        <dt>안드로이드</dt>
+        <dd>휴대폰 설정 → 위치 → 위치 서비스 → 타임라인 → <b>타임라인 데이터 내보내기</b></dd>
+        <dt>아이폰</dt>
+        <dd>Google 지도 앱 → 프로필 사진 → 설정 → 개인 콘텐츠 → <b>타임라인 데이터 내보내기</b></dd>
+        <dt>예전 파일</dt>
+        <dd>Google 테이크아웃에서 받은 월별 JSON이나 Records.json도 쓸 수 있어요. 여러 개를 한 번에 선택하면 합쳐져요.</dd>
+      </dl>
+      <p class="hint">메뉴 이름은 휴대폰 기종과 앱 버전에 따라 조금 다를 수 있어요. 내보낸 JSON을 이 기기로 옮긴 뒤 ‘타임라인 JSON 파일 선택’을 누르세요.</p>
+    </div>
+
+    <div class="stage" id="stage" hidden>
+      <div class="screen">
+        <canvas id="canvas" width="1920" height="1080"></canvas>
+        <video id="result" controls playsinline hidden></video>
+      </div>
+      <div class="controls" id="controls">
+        <button type="button" id="play" aria-label="재생">▶</button>
+        <input type="range" id="seek" min="0" value="0" aria-label="재생 위치">
+        <output id="clock">0:00</output>
+      </div>
+      <div class="controls" id="done" hidden>
+        <span id="doneText"></span>
+        <a class="primary" id="download">저장하기</a>
+        <button type="button" class="secondary" id="back">편집으로 돌아가기</button>
+      </div>
+      <p class="warn" id="mapWarn" role="status" hidden></p>
+    </div>
+  </main>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

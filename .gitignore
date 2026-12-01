@@ -1,0 +1,13 @@
+# Never commit real timeline exports: block every JSON file except the app's own.
+*.[jJ][sS][oO][nN]
+!/package.json
+!/app/data/cities.json
+[tT]akeout*/
+*.zip
+*.tgz
+
+# Exported videos
+*.[mM][pP]4
+
+__pycache__/
+node_modules/

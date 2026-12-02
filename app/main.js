@@ -45,6 +45,27 @@ function showError(node, message) {
   node.hidden = !message;
 }
 
+/** Whether the browser draws maps without a GPU, which makes exporting many times slower. */
+const softwareGraphics = (() => {
+  const gl = document.createElement('canvas').getContext('webgl');
+  if (!gl) return false; // the map shows its own error
+  const info = gl.getExtension('WEBGL_debug_renderer_info');
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return /swiftshader|llvmpipe|softpipe|software|basic render/i.test(name);
+})();
+
+/** A rough export time without a GPU, from measurements on a fast desktop CPU. */
+function slowText(frames, width, height) {
+  const minutes = Math.max(1, Math.round((frames * (0.13 + 0.045 * ((width * height) / 1e6))) / 60));
+  const lower = Number(el.quality.value) > 720 || Number(el.fps.value) > 30;
+  return (
+    `이 브라우저는 그래픽 가속(GPU)을 쓰지 못하고 있어서 영상 만들기가 느려요. 지금 설정이면 약 ${minutes}분, PC에 따라 그보다 더 걸릴 수 있어요. ` +
+    (lower ? '화질을 720p·30fps로 낮추거나 길이를 줄이면 빨라져요. ' : '길이를 줄이면 빨라져요. ') +
+    '브라우저 설정에서 ‘그래픽 가속 사용’을 켜고 다시 열면 훨씬 빨라질 수 있어요.'
+  );
+}
+
 // --- Loading files -------------------------------------------------------------------
 
 let worker = null;
@@ -271,6 +292,7 @@ function failScene(message) {
   scene = null;
   playing = false;
   showError(el.sceneError, message);
+  showError(el.slowWarn);
   el.make.disabled = true;
   el.play.disabled = true;
   el.seek.disabled = true;
@@ -329,6 +351,7 @@ async function rebuild() {
   position = Math.min(position, scene.seconds);
   el.seek.max = scene.totalFrames - 1;
   showError(el.sceneError);
+  showError(el.slowWarn, softwareGraphics ? slowText(scene.totalFrames, width, height) : '');
   for (const node of [el.make, el.play, el.seek]) node.disabled = false;
   dirty = true;
   updateControls();

@@ -6,8 +6,15 @@ import {
   Mp4OutputFormat,
   Output,
   QUALITY_HIGH,
+  Quality,
   getFirstEncodableVideoCodec,
 } from './vendor/mediabunny.min.mjs';
+
+/**
+ * Mediabunny sets the bitrate from the picture size alone, so at 60fps each frame got half
+ * the data and 1440p looked worse. Quality 0.9 asks for about 1.5x the bitrate of 'high'.
+ */
+const qualityFor = (fps) => (fps > 30 ? new Quality(0.9) : QUALITY_HIGH);
 
 /** Let the page handle clicks and repaint. Unlike timers, this isn't slowed in background tabs. */
 function breathe() {
@@ -24,16 +31,17 @@ function breathe() {
 /** Returns { blob, mapErrors }. */
 export async function exportVideo(renderer, scene, { signal, onProgress }) {
   const { width, height } = renderer.canvas;
+  const quality = qualityFor(scene.fps);
   const codec =
     typeof VideoEncoder === 'undefined'
       ? null
-      : await getFirstEncodableVideoCodec(['avc', 'vp9', 'av1'], { width, height, quality: QUALITY_HIGH });
+      : await getFirstEncodableVideoCodec(['avc', 'vp9', 'av1'], { width, height, quality });
   if (!codec) {
     throw new Error('이 브라우저에서는 영상을 만들 수 없어요. 최신 Chrome이나 Edge로 열어 주세요.');
   }
 
   const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
-  const source = new CanvasSource(renderer.canvas, { codec, quality: QUALITY_HIGH });
+  const source = new CanvasSource(renderer.canvas, { codec, quality });
   output.addVideoTrack(source, { frameRate: scene.fps });
 
   try {
